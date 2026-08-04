@@ -21,7 +21,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "bench": "npx tsx scripts/bench.mts",
+    "bench:score": "npx tsx scripts/score.mts",
+    "bench:compare": "npx tsx scripts/compare.mts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.100.1",

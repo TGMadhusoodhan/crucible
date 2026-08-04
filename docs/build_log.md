@@ -874,3 +874,28 @@ Full rewrite of Phase 3 review/patch loop to fix convergence failures.
 
 ### Left Off At
 - tsc: 0 errors. 86/86 tests pass. 15 changed files. Ready to commit. PROMPT 11 not yet provided.
+
+## Session 2026-07-07
+### Completed
+- PROMPT 13: Headless benchmark harness (A–D complete)
+
+### Files Created
+- `scripts/bench.mts` — headless pipeline runner + baseline mode; auto-resolves all 6 gate types (phase2_answering, phase2_confirm, phase3_micro_gate, phase3_arbitration, phase3_budget_gate, output_gate); writes bench-results/<run-id>/project/ + run.json
+- `scripts/score.mts` — scorer: runs tsc --noEmit + vitest bench-tests; emits score.json
+- `scripts/compare.mts` — comparison report: takes 2+ score.json files, prints markdown table + delta analysis
+- `bench/job-queue/task.md` — benchmark fixture: priority job queue with 5 deliberate ambiguities
+- `bench/job-queue/bench-tests/queue.test.ts` — 10 acceptance tests covering scheduling, deps, retry, concurrency, cancellation, lifecycle
+
+### Files Modified
+- `package.json` — added bench, bench:score, bench:compare npm scripts
+- `tsconfig.json` — added bench/ and bench-results/ to exclude list (generated code mustn't pollute main type check)
+
+### Decisions Made
+- Gate resolution policy: micro-gate → always R1 (logged); arbitration → accept; Q&A → recommended_option_id or first option
+- coderProvider locked to 'deepseek' literal type in PipelineConfig — confirmed, matches existing type definition
+- Baseline mode uses provider SDK directly (not adapter system) for a clean single-model control group
+- `hunks_merged` SSE event used to track hunks applied + repair attempts (conflicts count = disputes requiring resolution)
+- bench scripts type-check clean with @/* aliases via tsconfig paths + tsx
+
+### Left Off At
+- tsc: 0 errors. 107/107 tests pass. PROMPT 13 complete.
