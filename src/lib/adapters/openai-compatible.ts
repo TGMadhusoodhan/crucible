@@ -20,6 +20,7 @@ import {
   parseWithRepair,
   withRetry,
 } from './base'
+import { openAISamplingParams } from './sampling'
 
 export abstract class OpenAICompatibleAdapter extends BaseAdapter {
   protected readonly client: OpenAI
@@ -48,6 +49,7 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
     try {
       const res = await this.client.chat.completions.create({
         model:           this.modelId,
+        ...openAISamplingParams(),
         max_tokens:      8192,
         ...(this.supportsJsonMode() && { response_format: { type: 'json_object' } }),
         messages: [
@@ -95,6 +97,7 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
       const conversionPrompt = buildThinkingConversionPrompt(freeFormText, taskDescription)
       const res = await this.client.chat.completions.create({
         model:      this.modelId,
+        ...openAISamplingParams(),
         max_tokens: 2048,
         ...(this.supportsJsonMode() && { response_format: { type: 'json_object' } }),
         messages: [{ role: 'user', content: conversionPrompt }],
@@ -156,6 +159,7 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
       return await withRetry(async () => {
         const res = await this.client.chat.completions.create({
           model:      this.modelId,
+          ...openAISamplingParams(),
           max_tokens: 8192,
           messages: [
             { role: 'system', content: systemPrompt },
@@ -180,6 +184,7 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
 
       const s = await this.client.chat.completions.create({
         model:          this.modelId,
+        ...openAISamplingParams(),
         max_tokens:     16384,
         stream:         true,
         stream_options: { include_usage: true },

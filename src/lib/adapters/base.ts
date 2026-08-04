@@ -58,6 +58,15 @@ export interface StreamUsage {
 // tokensIn must be the TOTAL input count (uncached + cached) so that
 // uncached = tokensIn - cacheReadTokens - cacheWriteTokens is correct.
 
+// Models seen at runtime that have no MODEL_PRICING entry. Tracked so a
+// benchmark run can surface them instead of silently reporting $0.00 cost.
+const unpricedModels = new Set<string>()
+
+/** Model IDs encountered without a pricing entry, sorted. */
+export function getUnpricedModels(): string[] {
+  return [...unpricedModels].sort()
+}
+
 export function computeCostUsd(
   modelId:          string,
   tokensIn:         number,
@@ -68,7 +77,20 @@ export function computeCostUsd(
   const pricing = MODEL_PRICING[modelId]
     ?? MODEL_PRICING[modelId.toLowerCase()]
     ?? Object.entries(MODEL_PRICING).find(([k]) => k.toLowerCase() === modelId.toLowerCase())?.[1]
-  if (!pricing) return 0
+  if (!pricing) {
+    const firstSighting = !unpricedModels.has(modelId)
+    unpricedModels.add(modelId)
+    if (process.env.CRUCIBLE_STRICT_PRICING === '1') {
+      throw new Error(
+        `No MODEL_PRICING entry for "${modelId}". Add it before benchmarking, or ` +
+        `cost metrics will be silently zero.`,
+      )
+    }
+    if (firstSighting) {
+      console.warn(`[cost] No MODEL_PRICING entry for "${modelId}" — cost reported as $0.00.`)
+    }
+    return 0
+  }
   const uncached = Math.max(0, tokensIn - cacheReadTokens - cacheWriteTokens)
   return (
     uncached         / 1_000_000 * pricing.input +

@@ -21,6 +21,7 @@ import {
   parseWithRepair,
   withRetry,
 } from './base'
+import { anthropicSamplingParams } from './sampling'
 
 function wrapErr(err: unknown, phase: string, modelId: string): Error {
   if (err instanceof Anthropic.APIError) {
@@ -57,6 +58,7 @@ export class ClaudeAdapter extends BaseAdapter {
     try {
       const res = await this.client.messages.create({
         model:      this.modelId,
+        ...anthropicSamplingParams(),
         max_tokens: 8192,
         system:     THINKING_SYSTEM_PROMPT,
         messages:   [{ role: 'user', content: prompt }],
@@ -102,6 +104,7 @@ export class ClaudeAdapter extends BaseAdapter {
       const conversionPrompt = buildThinkingConversionPrompt(freeFormText, taskDescription)
       const res = await this.client.messages.create({
         model:      this.modelId,
+        ...anthropicSamplingParams(),
         max_tokens: 2048,
         messages:   [{ role: 'user', content: conversionPrompt }],
       })
@@ -161,6 +164,7 @@ export class ClaudeAdapter extends BaseAdapter {
       return await withRetry(async () => {
         const res = await this.client.messages.create({
           model:      this.modelId,
+          ...anthropicSamplingParams(),
           max_tokens: 8192,
           // Cache the system prompt — same prompt used repeatedly for review/spec calls.
           system:     [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
@@ -185,6 +189,7 @@ export class ClaudeAdapter extends BaseAdapter {
 
       const s = this.client.messages.stream({
         model:      this.modelId,
+        ...anthropicSamplingParams(),
         max_tokens: 32768,
         // Cache the generation system prompt — it's identical for every file in the session.
         system:     [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],

@@ -29,6 +29,10 @@ import crypto from 'crypto'
 process.env.DATA_DIR      ??= './data'
 process.env.ENCRYPTION_KEY ??= crypto.randomBytes(32).toString('hex')
 
+// Benchmark runs must fail loudly on an unpriced model rather than silently
+// reporting $0.00 cost. Callers can override by exporting the var beforehand.
+process.env.CRUCIBLE_STRICT_PRICING ??= '1'
+
 // ─── Imports — use @/* aliases (resolved by tsconfig paths + tsx) ─────────────
 
 import {
@@ -43,8 +47,54 @@ import {
   acceptOutputFile,
 } from '@/lib/pipeline/orchestrator'
 
-import { MODEL_PRICING } from '@/lib/adapters/base'
-import type { Provider, SSEEvent, PipelineSessionState } from '@/types'
+import { MODEL_PRICING, getUnpricedModels } from '@/lib/adapters/base'
+import { describeSampling } from '@/lib/adapters/sampling'
+import type { Provider, SSEEvent, PipelineSessionState, BudgetMode } from '@/types'
+
+// ─── Arm matrix ─────────────────────────────────────────────────────────────
+
+const ARM_IDS = [
+  'oneshot',
+  'matched-single',
+  'crucible',
+  'homogeneous',
+  'single-reviewer',
+  'no-cross-review',
+] as const
+type ArmId = typeof ARM_IDS[number]
+
+const DEFAULT_CODER = 'deepseek:deepseek-v4-pro'
+
+function printHelp(): void {
+  console.log(`Crucible benchmark harness — arm matrix
+
+Usage:
+  bench.mts --task <file> [--arm <id>] [flags] [--run-id <id>]
+
+Arms (--arm):
+  oneshot          A0  single one-shot call.       requires --baseline <p:m>
+  matched-single   A1  same model in all 3 slots.  requires --model <p:m>   (budgetMode FULL, locked)
+  crucible         A3  coder + 2 heterogeneous reviewers. requires --r1 --r2 (--coder defaults ${DEFAULT_CODER}; FULL, locked)
+  homogeneous      A4  crucible but r1 & r2 SAME provider (asserted). requires --r1 --r2
+  single-reviewer  A5  crucible but R1 only.        requires --r1 --r2      (budgetMode CONSERVATION, locked)
+  no-cross-review  A6  crucible minus mutual-eval.  requires --r1 --r2      (sets CRUCIBLE_DISABLE_CROSS_REVIEW=1)
+
+If --arm is omitted: 'oneshot' when --baseline is present, otherwise 'crucible'.
+
+Flags:
+  --task <file>          task description markdown (required)
+  --coder <provider:modelId>   coder slot (default ${DEFAULT_CODER})
+  --r1 <provider:modelId>      reviewer 1
+  --r2 <provider:modelId>      reviewer 2
+  --model <provider:modelId>   the single model for matched-single
+  --baseline <provider:modelId> the single model for oneshot
+  --run-id <id>          run identifier (default run-<timestamp>)
+  --help                 print this help and exit
+
+API keys read from env: DEEPSEEK_KEY, ANTHROPIC_KEY, OPENAI_KEY,
+  GOOGLE_KEY, MISTRAL_KEY, OPENROUTER_KEY, GROQ_KEY, TOGETHER_KEY, ZAI_KEY
+`)
+}
 
 // ─── CLI arg parsing ──────────────────────────────────────────────────────────
 
@@ -52,13 +102,25 @@ function parseArgs(): {
   taskFile:  string
   r1:        string | null
   r2:        string | null
+  coder:     string | null
+  model:     string | null
+  arm:       string | null
   runId:     string
   baseline:  string | null
 } {
   const args = process.argv.slice(2)
+
+  if (args.includes('--help') || args.includes('-h')) {
+    printHelp()
+    process.exit(0)
+  }
+
   let taskFile = ''
   let r1: string | null = null
   let r2: string | null = null
+  let coder: string | null = null
+  let model: string | null = null
+  let arm: string | null = null
   let runId: string | null = null
   let baseline: string | null = null
 
@@ -66,12 +128,15 @@ function parseArgs(): {
     if (args[i] === '--task'     && args[i + 1]) { taskFile = args[++i]! }
     if (args[i] === '--r1'       && args[i + 1]) { r1 = args[++i]!      }
     if (args[i] === '--r2'       && args[i + 1]) { r2 = args[++i]!      }
+    if (args[i] === '--coder'    && args[i + 1]) { coder = args[++i]!   }
+    if (args[i] === '--model'    && args[i + 1]) { model = args[++i]!   }
+    if (args[i] === '--arm'      && args[i + 1]) { arm = args[++i]!     }
     if (args[i] === '--run-id'   && args[i + 1]) { runId = args[++i]!   }
     if (args[i] === '--baseline' && args[i + 1]) { baseline = args[++i]! }
   }
 
   if (!taskFile) {
-    console.error('Usage: bench.mts --task <file> (--r1 <p:m> --r2 <p:m> | --baseline <p:m>) [--run-id <id>]')
+    console.error('Usage: bench.mts --task <file> [--arm <id>] [flags]. Run with --help for the arm matrix.')
     process.exit(1)
   }
 
@@ -79,9 +144,112 @@ function parseArgs(): {
     taskFile,
     r1,
     r2,
+    coder,
+    model,
+    arm,
     runId: runId ?? `run-${Date.now()}`,
     baseline,
   }
+}
+
+// ─── Arm resolution ───────────────────────────────────────────────────────────
+
+interface Slot { provider: Provider; modelId: string }
+
+interface ResolvedArm {
+  arm:                 ArmId
+  mode:                'baseline' | 'pipeline'
+  baseline:            Slot | null
+  coder:               Slot | null
+  r1:                  Slot | null
+  r2:                  Slot | null
+  budgetMode:          BudgetMode
+  budgetModeLocked:    boolean
+  crossReviewDisabled: boolean
+}
+
+/**
+ * Resolves the six-arm matrix into a concrete config. Validates the flags each
+ * arm requires and applies its experimental condition (budget mode lock,
+ * cross-review ablation env var, homogeneity assertions). Exits with a clear
+ * error on invalid input — this runs before any API call.
+ */
+function resolveArm(opts: ReturnType<typeof parseArgs>): ResolvedArm {
+  // Infer arm when not given: oneshot if --baseline present, else crucible.
+  let arm = opts.arm as ArmId | null
+  if (!arm) arm = opts.baseline ? 'oneshot' : 'crucible'
+
+  if (!ARM_IDS.includes(arm)) {
+    console.error(`Invalid --arm "${arm}". Must be one of: ${ARM_IDS.join(' | ')}`)
+    process.exit(1)
+  }
+
+  if (arm === 'oneshot') {
+    if (!opts.baseline) {
+      console.error(`arm 'oneshot' requires --baseline <provider:modelId>`)
+      process.exit(1)
+    }
+    return {
+      arm, mode: 'baseline',
+      baseline: parseProviderModel(opts.baseline),
+      coder: null, r1: null, r2: null,
+      budgetMode: 'FULL', budgetModeLocked: false, crossReviewDisabled: false,
+    }
+  }
+
+  if (arm === 'matched-single') {
+    if (!opts.model) {
+      console.error(`arm 'matched-single' requires --model <provider:modelId>`)
+      process.exit(1)
+    }
+    const m = parseProviderModel(opts.model)
+    return {
+      arm, mode: 'pipeline',
+      baseline: null,
+      coder: m, r1: m, r2: m,
+      budgetMode: 'FULL', budgetModeLocked: true, crossReviewDisabled: false,
+    }
+  }
+
+  // crucible | homogeneous | single-reviewer | no-cross-review — all need r1+r2,
+  // coder defaults to DEFAULT_CODER.
+  if (!opts.r1 || !opts.r2) {
+    console.error(`arm '${arm}' requires --r1 <provider:modelId> and --r2 <provider:modelId>`)
+    process.exit(1)
+  }
+  const coder = parseProviderModel(opts.coder ?? DEFAULT_CODER)
+  const r1    = parseProviderModel(opts.r1)
+  const r2    = parseProviderModel(opts.r2)
+
+  if (arm === 'homogeneous' && r1.provider !== r2.provider) {
+    console.error(
+      `arm 'homogeneous' requires r1 and r2 on the SAME provider ` +
+      `(got ${r1.provider} and ${r2.provider}). The arm is meaningless otherwise.`,
+    )
+    process.exit(1)
+  }
+  if (arm === 'crucible' && r1.provider === r2.provider) {
+    console.warn(
+      `WARNING: arm 'crucible' run with r1 and r2 on the same provider ` +
+      `(${r1.provider}). This is silently arm A4 (homogeneous), not a ` +
+      `heterogeneous comparison.`,
+    )
+  }
+
+  const budgetMode: BudgetMode = arm === 'single-reviewer' ? 'CONSERVATION' : 'FULL'
+  const crossReviewDisabled = arm === 'no-cross-review'
+  if (crossReviewDisabled) process.env.CRUCIBLE_DISABLE_CROSS_REVIEW = '1'
+
+  return {
+    arm, mode: 'pipeline',
+    baseline: null,
+    coder, r1, r2,
+    budgetMode, budgetModeLocked: true, crossReviewDisabled,
+  }
+}
+
+function specOf(s: Slot | null): string | null {
+  return s ? `${s.provider}:${s.modelId}` : null
 }
 
 function parseProviderModel(spec: string): { provider: Provider; modelId: string } {
@@ -148,6 +316,7 @@ interface RunMetrics {
   totalTokensOut:   number
   hunksApplied:     number
   repairsTriggered: number
+  modelCalls:       number
   roundsPerFile:    Record<string, number>
   autoDecisions:    AutoDecision[]
   phaseLatencies:   Record<string, number>
@@ -155,17 +324,17 @@ interface RunMetrics {
 
 // ─── Autopilot loop ───────────────────────────────────────────────────────────
 
-const CODER_PROVIDER = 'deepseek' as const
-const CODER_MODEL_ID  = 'deepseek-v4-pro' as const
-
 async function runHeadless(params: {
-  taskDescription: string
-  r1:              { provider: Provider; modelId: string }
-  r2:              { provider: Provider; modelId: string }
-  outDir:          string
-  runId:           string
+  taskDescription:  string
+  coder:            Slot
+  r1:               Slot
+  r2:               Slot
+  budgetMode:       BudgetMode
+  budgetModeLocked: boolean
+  outDir:           string
+  runId:            string
 }): Promise<RunMetrics> {
-  const { taskDescription, r1, r2, outDir } = params
+  const { taskDescription, coder, r1, r2, budgetMode, budgetModeLocked, outDir } = params
 
   const startMs = Date.now()
   const autoDecisions: AutoDecision[] = []
@@ -178,6 +347,7 @@ async function runHeadless(params: {
   let totalTokensOut   = 0
   let hunksApplied     = 0
   let repairsTriggered = 0
+  let modelCalls       = 0
   const roundsPerFile: Record<string, number> = {}
 
   // ── Session setup ─────────────────────────────────────────────────────────
@@ -189,10 +359,15 @@ async function runHeadless(params: {
     taskDescription,
     workspaceDir:    null,
     projectName:     'Benchmark',
+    budgetMode,
+    budgetModeLocked,
     config: {
-      coderProvider: CODER_PROVIDER,
-      coderModelId:  CODER_MODEL_ID,
-      coderApiKey:   resolveKey(CODER_PROVIDER),
+      // The coder slot is CLI-driven for the arm matrix. getAdapter() resolves
+      // any provider at runtime; the PipelineConfig type pins the coder to
+      // deepseek, so cast to satisfy it without widening the shared type.
+      coderProvider: coder.provider as 'deepseek',
+      coderModelId:  coder.modelId  as 'deepseek-v4-pro',
+      coderApiKey:   resolveKey(coder.provider),
       r1Provider:    r1.provider,
       r1ModelId:     r1.modelId,
       r1ApiKey:      resolveKey(r1.provider),
@@ -226,6 +401,7 @@ async function runHeadless(params: {
         totalTokensOut   += e.tokensOut
         cacheReadTokens  += e.cacheReadTokens  ?? 0
         cacheWriteTokens += e.cacheWriteTokens ?? 0
+        modelCalls       += 1
         break
 
       case 'file_accepted': {
@@ -365,6 +541,7 @@ async function runHeadless(params: {
     totalTokensOut,
     hunksApplied,
     repairsTriggered,
+    modelCalls,
     roundsPerFile,
     autoDecisions,
     phaseLatencies,
@@ -387,7 +564,7 @@ async function runBaseline(params: {
   apiKey:   string
   task:     string
   outDir:   string
-}): Promise<{ wallClockMs: number; costUsd: number; tokenCount: number }> {
+}): Promise<{ wallClockMs: number; costUsd: number; tokenCount: number; tokensIn: number; tokensOut: number }> {
   const { provider, modelId, apiKey, task, outDir } = params
   const startMs = Date.now()
   let rawText      = ''
@@ -454,108 +631,175 @@ async function runBaseline(params: {
   const pricing = MODEL_PRICING[modelId] ?? { input: 0, output: 0 }
   const costUsd = (inputTokens * pricing.input + outputTokens * pricing.output) / 1_000_000
 
-  return { wallClockMs: Date.now() - startMs, costUsd, tokenCount: inputTokens + outputTokens }
+  return {
+    wallClockMs: Date.now() - startMs,
+    costUsd,
+    tokenCount: inputTokens + outputTokens,
+    tokensIn:   inputTokens,
+    tokensOut:  outputTokens,
+  }
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
-  const { taskFile, r1, r2, runId, baseline } = parseArgs()
+  const opts = parseArgs()
+  const { taskFile, runId } = opts
 
   if (!fs.existsSync(taskFile)) {
     console.error(`Task file not found: ${taskFile}`)
     process.exit(1)
   }
 
+  // Resolve the arm before any API call: validates flags, applies the
+  // experimental condition (budget lock, cross-review ablation env, homogeneity
+  // assertions). May exit with a clear error on invalid input.
+  const resolved = resolveArm(opts)
+  log(`Arm: ${resolved.arm}`)
+
   const taskDescription = fs.readFileSync(taskFile, 'utf8')
   const resultsRoot     = 'bench-results'
 
-  // ── Baseline mode ──────────────────────────────────────────────────────
+  // Determine the output directory upfront so that even a crashed run leaves a
+  // self-describing run.json artifact behind (status: 'failed'). Silently
+  // retrying until success is survivorship bias.
+  const outDir = resolved.mode === 'baseline'
+    ? path.join(resultsRoot, `${runId}-baseline`)
+    : path.join(resultsRoot, runId)
+  fs.mkdirSync(outDir, { recursive: true })
 
-  if (baseline) {
-    const { provider, modelId } = parseProviderModel(baseline)
-    const outDir = path.join(resultsRoot, `${runId}-baseline`)
-    fs.mkdirSync(outDir, { recursive: true })
+  const slots = {
+    coder: specOf(resolved.coder),
+    r1:    specOf(resolved.r1),
+    r2:    specOf(resolved.r2),
+  }
 
-    log(`Running BASELINE with ${provider}:${modelId}…`)
-    const result = await runBaseline({
-      provider,
-      modelId,
-      apiKey: resolveKey(provider),
-      task:   taskDescription,
+  try {
+    // ── Baseline mode (arm A0: oneshot) ──────────────────────────────────────
+
+    if (resolved.mode === 'baseline') {
+      const { provider, modelId } = resolved.baseline!
+
+      log(`Running BASELINE with ${provider}:${modelId}…`)
+      const result = await runBaseline({
+        provider,
+        modelId,
+        apiKey: resolveKey(provider),
+        task:   taskDescription,
+        outDir,
+      })
+
+      const runJson = {
+        mode:                'baseline',
+        status:              'ok',
+        arm:                 resolved.arm,
+        runId:               `${runId}-baseline`,
+        provider,
+        modelId,
+        taskFile,
+        startedAt:           new Date(Date.now() - result.wallClockMs).toISOString(),
+        completedAt:         new Date().toISOString(),
+        wallClockMs:         result.wallClockMs,
+        totalCostUsd:        result.costUsd,
+        tokenCount:          result.tokenCount,
+        budgetModeRequested: resolved.budgetMode,
+        crossReviewDisabled: resolved.crossReviewDisabled,
+        slots,
+        compute: {
+          totalTokensIn:    result.tokensIn,
+          totalTokensOut:   result.tokensOut,
+          cacheReadTokens:  0,
+          cacheWriteTokens: 0,
+          modelCalls:       1,
+        },
+        sampling:       describeSampling(),
+        modelSnapshots: { baseline: modelId },
+        unpricedModels: getUnpricedModels(),
+      }
+      fs.writeFileSync(path.join(outDir, 'run.json'), JSON.stringify(runJson, null, 2))
+      log(`Done. Results in ${outDir}/`)
+      log(`Cost: $${result.costUsd.toFixed(4)} | Time: ${(result.wallClockMs / 1000).toFixed(1)}s`)
+      return
+    }
+
+    // ── Full pipeline mode (arms A1, A3–A6) ──────────────────────────────────
+
+    log(`Running PIPELINE [${resolved.arm}]: coder=${slots.coder} r1=${slots.r1} r2=${slots.r2} ` +
+        `budgetMode=${resolved.budgetMode}${resolved.crossReviewDisabled ? ' (cross-review disabled)' : ''}`)
+
+    const metrics = await runHeadless({
+      taskDescription,
+      coder:            resolved.coder!,
+      r1:               resolved.r1!,
+      r2:               resolved.r2!,
+      budgetMode:       resolved.budgetMode,
+      budgetModeLocked: resolved.budgetModeLocked,
       outDir,
+      runId,
     })
 
     const runJson = {
-      mode:         'baseline',
-      runId:        `${runId}-baseline`,
-      provider,
-      modelId,
+      mode:                'pipeline',
+      status:              'ok',
+      arm:                 resolved.arm,
+      runId,
       taskFile,
-      startedAt:    new Date(Date.now() - result.wallClockMs).toISOString(),
-      completedAt:  new Date().toISOString(),
-      wallClockMs:  result.wallClockMs,
-      totalCostUsd: result.costUsd,
-      tokenCount:   result.tokenCount,
+      coder:               slots.coder,
+      r1:                  slots.r1,
+      r2:                  slots.r2,
+      startedAt:           new Date(metrics.startMs).toISOString(),
+      completedAt:         new Date(metrics.endMs).toISOString(),
+      wallClockMs:         metrics.wallClockMs,
+      totalCostUsd:        metrics.totalCostUsd,
+      totalTokensIn:       metrics.totalTokensIn,
+      totalTokensOut:      metrics.totalTokensOut,
+      cacheReadTokens:     metrics.cacheReadTokens,
+      cacheWriteTokens:    metrics.cacheWriteTokens,
+      cacheHitRate:        metrics.totalTokensIn > 0
+        ? metrics.cacheReadTokens / metrics.totalTokensIn
+        : 0,
+      hunksApplied:        metrics.hunksApplied,
+      repairsTriggered:    metrics.repairsTriggered,
+      roundsPerFile:       metrics.roundsPerFile,
+      autoDecisions:       metrics.autoDecisions,
+      phaseLatencies:      metrics.phaseLatencies,
+      budgetModeRequested: resolved.budgetMode,
+      crossReviewDisabled: resolved.crossReviewDisabled,
+      slots,
+      compute: {
+        totalTokensIn:    metrics.totalTokensIn,
+        totalTokensOut:   metrics.totalTokensOut,
+        cacheReadTokens:  metrics.cacheReadTokens,
+        cacheWriteTokens: metrics.cacheWriteTokens,
+        modelCalls:       metrics.modelCalls,
+      },
+      sampling:            describeSampling(),
+      modelSnapshots:      { coder: slots.coder, r1: slots.r1, r2: slots.r2 },
+      unpricedModels:      getUnpricedModels(),
     }
+
     fs.writeFileSync(path.join(outDir, 'run.json'), JSON.stringify(runJson, null, 2))
-    log(`Done. Results in ${outDir}/`)
-    log(`Cost: $${result.costUsd.toFixed(4)} | Time: ${(result.wallClockMs / 1000).toFixed(1)}s`)
-    return
+    log(`\nResults written to ${outDir}/`)
+    log(`Cost: $${metrics.totalCostUsd.toFixed(4)} | Time: ${(metrics.wallClockMs / 1000).toFixed(1)}s`)
+    log(`Hunks applied: ${metrics.hunksApplied} | Repairs: ${metrics.repairsTriggered} | Model calls: ${metrics.modelCalls}`)
+    log(`Auto-decisions: ${metrics.autoDecisions.length}`)
+  } catch (err) {
+    // A crashed run must still be recorded as a failure, not left as a missing
+    // artifact. Downstream scoring/aggregation must be able to see it failed.
+    const failJson = {
+      mode:      resolved.mode,
+      status:    'failed',
+      arm:       resolved.arm,
+      runId:     resolved.mode === 'baseline' ? `${runId}-baseline` : runId,
+      taskFile,
+      slots,
+      error:     err instanceof Error ? err.message : String(err),
+      failedAt:  new Date().toISOString(),
+    }
+    fs.writeFileSync(path.join(outDir, 'run.json'), JSON.stringify(failJson, null, 2))
+    log(`Run FAILED — recorded status:'failed' in ${outDir}/run.json`)
+    throw err
   }
-
-  // ── Full pipeline mode ─────────────────────────────────────────────────
-
-  if (!r1 || !r2) {
-    console.error('Provide --r1 and --r2 (or --baseline) provider:model specs')
-    process.exit(1)
-  }
-
-  const r1Parsed = parseProviderModel(r1)
-  const r2Parsed = parseProviderModel(r2)
-  const outDir   = path.join(resultsRoot, runId)
-  fs.mkdirSync(outDir, { recursive: true })
-
-  log(`Running PIPELINE: coder=deepseek:${CODER_MODEL_ID} r1=${r1} r2=${r2}`)
-
-  const metrics = await runHeadless({
-    taskDescription,
-    r1:     r1Parsed,
-    r2:     r2Parsed,
-    outDir,
-    runId,
-  })
-
-  const runJson = {
-    mode:             'pipeline',
-    runId,
-    taskFile,
-    coder:            `${CODER_PROVIDER}:${CODER_MODEL_ID}`,
-    r1,
-    r2,
-    startedAt:        new Date(metrics.startMs).toISOString(),
-    completedAt:      new Date(metrics.endMs).toISOString(),
-    wallClockMs:      metrics.wallClockMs,
-    totalCostUsd:     metrics.totalCostUsd,
-    totalTokensIn:    metrics.totalTokensIn,
-    totalTokensOut:   metrics.totalTokensOut,
-    cacheReadTokens:  metrics.cacheReadTokens,
-    cacheWriteTokens: metrics.cacheWriteTokens,
-    cacheHitRate:     metrics.totalTokensIn > 0
-      ? metrics.cacheReadTokens / metrics.totalTokensIn
-      : 0,
-    hunksApplied:     metrics.hunksApplied,
-    repairsTriggered: metrics.repairsTriggered,
-    roundsPerFile:    metrics.roundsPerFile,
-    autoDecisions:    metrics.autoDecisions,
-    phaseLatencies:   metrics.phaseLatencies,
-  }
-
-  fs.writeFileSync(path.join(outDir, 'run.json'), JSON.stringify(runJson, null, 2))
-  log(`\nResults written to ${outDir}/`)
-  log(`Cost: $${metrics.totalCostUsd.toFixed(4)} | Time: ${(metrics.wallClockMs / 1000).toFixed(1)}s`)
-  log(`Hunks applied: ${metrics.hunksApplied} | Repairs: ${metrics.repairsTriggered}`)
-  log(`Auto-decisions: ${metrics.autoDecisions.length}`)
 }
 
 main().catch(err => {

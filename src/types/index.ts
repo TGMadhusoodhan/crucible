@@ -549,6 +549,7 @@ export interface PipelineSessionState {
   conversationHistory:    Message[]
   pendingHumanOverrides:  string[]
   budgetMode:             BudgetMode
+  budgetModeLocked?:      boolean
   createdAt:              number
   updatedAt:              number
   error?:                 string

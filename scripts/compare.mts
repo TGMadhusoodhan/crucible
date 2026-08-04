@@ -33,11 +33,17 @@ interface ScoreJson {
 interface RunJson {
   mode?:      string
   runId?:     string
+  arm?:       string
   r1?:        string
   r2?:        string
   coder?:     string
   provider?:  string
   modelId?:   string
+  compute?: {
+    totalTokensIn?:  number
+    totalTokensOut?: number
+    modelCalls?:     number
+  }
 }
 
 function resolveScorePath(arg: string): string {
@@ -161,6 +167,40 @@ function main() {
       lines.push(`- TSC errors: ${tscDelta >= 0 ? '+' : ''}${tscDelta}`)
       lines.push('')
     }
+  }
+
+  // ── Compute parity (vs matched-single) ──────────────────────────────────
+  //
+  // Reported so the reader can judge the comparison. NEVER used to normalize or
+  // adjust any correctness number — that would manufacture parity rather than
+  // measure it.
+
+  lines.push('### Compute Parity')
+  lines.push('')
+
+  const reference = runs.find(r => r.run.arm === 'matched-single')
+  if (!reference) {
+    lines.push('Compute parity: no matched-single arm in this comparison set')
+    lines.push('')
+  } else {
+    const tokensOf = (r: RunJson) =>
+      (r.compute?.totalTokensIn ?? 0) + (r.compute?.totalTokensOut ?? 0)
+    const callsOf  = (r: RunJson) => r.compute?.modelCalls ?? 0
+
+    const refTokens = tokensOf(reference.run)
+    const refCalls  = callsOf(reference.run)
+
+    lines.push('Compute parity (vs matched-single):')
+    for (const { run, label } of runs) {
+      if (run.arm === 'matched-single') continue
+      const armLabel  = run.arm ?? label
+      const tokenRatio = refTokens > 0 ? tokensOf(run) / refTokens : NaN
+      const callRatio  = refCalls  > 0 ? callsOf(run)  / refCalls  : NaN
+      const tokenStr = Number.isFinite(tokenRatio) ? `${fmt(tokenRatio, 2)}x` : 'n/a'
+      const callStr  = Number.isFinite(callRatio)  ? `${fmt(callRatio, 1)}x`  : 'n/a'
+      lines.push(`  ${armLabel.padEnd(16)} ${tokenStr} tokens, ${callStr} model calls`)
+    }
+    lines.push('')
   }
 
   const output = lines.join('\n')

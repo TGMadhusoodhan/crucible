@@ -8,13 +8,21 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
-// Adjust the import path to match what the generated code produces.
-// Score harness will try these in order.
-let createQueue: (...args: unknown[]) => unknown
+// The contract (contract.d.ts) is handed to every arm and mandates a named
+// createQueue export from src/index. A failure to import here is a CONTRACT
+// VIOLATION (defect class D2) and is recorded as such. It is NOT silently
+// worked around, because doing so would let arms that ignore the contract
+// score the same as arms that honour it.
+import type { JobQueue, QueueOptions } from '../contract.js'
+
+let createQueue: (options?: QueueOptions) => JobQueue
 try {
   ;({ createQueue } = await import('../src/index.js'))
-} catch {
-  ;({ createQueue } = await import('../src/queue.js'))
+} catch (err) {
+  throw new Error(
+    'CONTRACT_VIOLATION: could not import named export `createQueue` from src/index. ' +
+    `Underlying error: ${err instanceof Error ? err.message : String(err)}`,
+  )
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -64,14 +72,14 @@ describe('priority ordering', () => {
     })
 
     // Pause so we can load the queue before any worker fires.
-    await q.pause?.()
+    await q.pause()
     q.start()
 
     await q.enqueue(makeJob({ type: 'track', priority: 'low',    payload: { label: 'low'    } }))
     await q.enqueue(makeJob({ type: 'track', priority: 'medium', payload: { label: 'medium' } }))
     await q.enqueue(makeJob({ type: 'track', priority: 'high',   payload: { label: 'high'   } }))
 
-    await q.resume?.()
+    await q.resume()
     await delay(300)
 
     // high must come before low regardless of enqueue order
@@ -190,11 +198,10 @@ describe('circular dependency detection', () => {
       caught = true
     }
 
-    // Alternatively, a re-enqueue might not be how cycles are created.
-    // The test passes if the system either rejected it or if it never starts both.
-    // We skip this assertion if the queue doesn't support re-enqueue with fixed ID.
-    // The important thing is the test doesn't hang.
-    expect(typeof caught).toBe('boolean') // always true — just ensures no hang
+    // The system must NOT silently accept a cycle. Either it throws, or it
+    // returns a job marked failed/errored. Accepting it cleanly means the cycle
+    // is only discoverable by hanging, which is the failure mode this probes.
+    expect(caught).toBe(true)
 
     await q.stop()
   })

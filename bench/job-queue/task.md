@@ -81,3 +81,11 @@ At minimum:
 - `package.json` — dependencies (`express`, `uuid` or similar)
 
 The system should be fully runnable with `npm install && node dist/index.js` (or `ts-node src/index.ts`).
+
+## Interface Contract
+
+The implementation MUST satisfy the accompanying `contract.d.ts` exactly. In
+particular, `createQueue` must be a named export from `src/index.ts` (and
+`createApi` a named export from `src/api.ts`, re-exported from `src/index.ts`).
+The deliberate ambiguities above remain unspecified — the contract pins only the
+public surface.

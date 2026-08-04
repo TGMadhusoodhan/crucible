@@ -83,10 +83,15 @@ async function runTypeCheck(projectDir: string): Promise<{ errors: number; outpu
   if (wroteTsconfig) fs.unlinkSync(tsconfigPath)
 
   const combined = (stdout + stderr).trim()
-  const errors = combined
-    .split('\n')
-    .filter(line => line.includes('error TS'))
-    .length
+
+  // Count UNIQUE diagnostics keyed by (file, line, col, code).
+  const DIAG = /^(.+?)\((\d+),(\d+)\):\s+error\s+(TS\d+):/
+  const seen = new Set<string>()
+  for (const line of combined.split('\n')) {
+    const m = DIAG.exec(line.trim())
+    if (m) seen.add(`${m[1]}:${m[2]}:${m[3]}:${m[4]}`)
+  }
+  const errors = seen.size
 
   log(`[tsc] ${errors === 0 ? 'Clean' : `${errors} error(s)`} (exit ${code})`)
   if (combined) log(combined.slice(0, 2000)) // show first 2k chars
@@ -100,15 +105,17 @@ async function runTests(
   projectDir:    string,
   benchTestsDir: string,
 ): Promise<{
-  ran:          boolean
-  passed:       number
-  failed:       number
-  total:        number
-  output:       string
+  ran:               boolean
+  passed:            number
+  failed:            number
+  total:             number
+  output:            string
+  contractViolation: boolean
+  collectionFailed:  boolean
 }> {
   if (!fs.existsSync(benchTestsDir)) {
     log(`[vitest] No bench-tests dir at ${benchTestsDir} — skipping`)
-    return { ran: false, passed: 0, failed: 0, total: 0, output: '' }
+    return { ran: false, passed: 0, failed: 0, total: 0, output: '', contractViolation: false, collectionFailed: false }
   }
 
   log('\n[vitest] Running acceptance tests…')
@@ -120,6 +127,13 @@ async function runTests(
     for (const f of fs.readdirSync(benchTestsDir)) {
       fs.copyFileSync(path.join(benchTestsDir, f), path.join(destTestsDir, f))
     }
+  }
+
+  // The acceptance tests import type-only from '../contract.js'. Copy the
+  // task's contract.d.ts into the project root so that resolves.
+  const contractSrc = path.join(path.dirname(benchTestsDir), 'contract.d.ts')
+  if (fs.existsSync(contractSrc)) {
+    fs.copyFileSync(contractSrc, path.join(projectDir, 'contract.d.ts'))
   }
 
   // Write a minimal vitest config if not present
@@ -146,9 +160,10 @@ export default defineConfig({ test: { testTimeout: 10_000 } })
     await runCommand('npm', ['install', '--save-dev', 'vitest', '--prefer-offline', '--silent'], projectDir)
   }
 
+  const jsonOut = path.join(projectDir, '.vitest-result.json')
   const { stdout, stderr } = await runCommand(
     'npx',
-    ['vitest', 'run', 'bench-tests', '--reporter=verbose'],
+    ['vitest', 'run', 'bench-tests', '--reporter=json', `--outputFile=${jsonOut}`],
     projectDir,
   )
 
@@ -156,19 +171,45 @@ export default defineConfig({ test: { testTimeout: 10_000 } })
 
   const combined = (stdout + stderr).trim()
 
-  // Parse vitest output for pass/fail counts
-  const passMatch  = combined.match(/(\d+)\s+passed/)
-  const failMatch  = combined.match(/(\d+)\s+failed/)
-  const totalMatch = combined.match(/Tests\s+(\d+)\s+\|/)
+  let passed = 0
+  let failed = 0
+  let total  = 0
+  let contractViolation = false
 
-  const passed = passMatch  ? parseInt(passMatch[1]!)  : 0
-  const failed = failMatch  ? parseInt(failMatch[1]!)  : 0
-  const total  = totalMatch ? parseInt(totalMatch[1]!) : passed + failed
+  if (fs.existsSync(jsonOut)) {
+    try {
+      const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8')) as {
+        numPassedTests?: number
+        numFailedTests?: number
+        numTotalTests?:  number
+        testResults?: { message?: string; assertionResults?: { status: string }[] }[]
+      }
+      passed = report.numPassedTests ?? 0
+      failed = report.numFailedTests ?? 0
+      total  = report.numTotalTests  ?? passed + failed
+
+      // A suite that throws at import time reports 0 tests. Distinguish that
+      // from "all tests failed": it is a contract violation (defect D2), and it
+      // must never be silently scored as 0/0.
+      const suiteErrors = (report.testResults ?? [])
+        .map(r => r.message ?? '')
+        .join('\n')
+      if (suiteErrors.includes('CONTRACT_VIOLATION')) contractViolation = true
+    } catch {
+      // fall through with zeros; caller sees collectionFailed below
+    }
+    fs.rmSync(jsonOut, { force: true })
+  }
+
+  // If the suite failed to collect, total stays 0 and the run is FLAGGED rather
+  // than recorded as a clean zero. Dropping or zeroing failed runs is
+  // survivorship bias and can invert the study's conclusions.
+  const collectionFailed = total === 0
 
   log(`[vitest] ${passed} passed, ${failed} failed of ${total} total`)
   if (combined) log(combined.slice(0, 3000))
 
-  return { ran: true, passed, failed, total, output: combined }
+  return { ran: true, passed, failed, total, output: combined, contractViolation, collectionFailed }
 }
 
 // ─── Score output shape ───────────────────────────────────────────────────────
@@ -182,6 +223,12 @@ interface ScoreJson {
   testsFailed:  number
   testsTotal:   number
   testsRan:     boolean
+  contractViolation: boolean
+  collectionFailed:  boolean
+  passRate:     number          // testsPassed / testsTotal, 0 if suite didn't collect
+  costPerTestPassed: number | null
+  sampling?:    unknown         // copied from run.json for provenance
+  modelSnapshots?: unknown      // copied from run.json
   cost:         number
   wallClockMs:  number
   tscOutput?:   string
@@ -245,7 +292,7 @@ async function main() {
     runTypeCheck(projectDir),
     benchTestsDir
       ? runTests(projectDir, benchTestsDir)
-      : Promise.resolve({ ran: false, passed: 0, failed: 0, total: 0, output: '' }),
+      : Promise.resolve({ ran: false, passed: 0, failed: 0, total: 0, output: '', contractViolation: false, collectionFailed: false }),
   ])
 
   const score: ScoreJson = {
@@ -257,6 +304,14 @@ async function main() {
     testsFailed: testResult.failed,
     testsTotal:  testResult.total,
     testsRan:    testResult.ran,
+    contractViolation: testResult.contractViolation,
+    collectionFailed:  testResult.collectionFailed,
+    passRate:    testResult.total > 0 ? testResult.passed / testResult.total : 0,
+    costPerTestPassed: testResult.passed > 0
+      ? (runJson.totalCostUsd ?? runJson.cost ?? 0) / testResult.passed
+      : null,
+    sampling:       (runJson as Record<string, unknown>).sampling,
+    modelSnapshots: (runJson as Record<string, unknown>).modelSnapshots,
     cost:        runJson.totalCostUsd ?? runJson.cost ?? 0,
     wallClockMs: runJson.wallClockMs ?? 0,
     tscOutput:   tscResult.output.slice(0, 5000) || undefined,
@@ -266,7 +321,9 @@ async function main() {
   const scorePath = path.join(resultsDir, 'score.json')
   fs.writeFileSync(scorePath, JSON.stringify(score, null, 2))
   log(`\nScore written to ${scorePath}`)
-  log(`compiles=${score.compiles} | tscErrors=${score.tscErrors} | tests=${score.testsPassed}/${score.testsTotal} | cost=$${score.cost.toFixed(4)}`)
+  log(`compiles=${score.compiles} | tscErrors=${score.tscErrors} | tests=${score.testsPassed}/${score.testsTotal} (passRate=${(score.passRate * 100).toFixed(1)}%) | cost=$${score.cost.toFixed(4)}`)
+  if (score.contractViolation) log('  !! CONTRACT VIOLATION: implementation did not export createQueue from src/index')
+  if (score.collectionFailed)  log('  !! SUITE FAILED TO COLLECT: this run is a FAILURE, not a zero. Do not drop it.')
 }
 
 main().catch(err => {

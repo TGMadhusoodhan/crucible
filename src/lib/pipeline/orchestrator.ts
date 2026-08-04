@@ -294,6 +294,7 @@ export interface StartPipelineParams {
   config:          PipelineConfig
   contextInput?:   ContextInput
   budgetMode?:     BudgetMode
+  budgetModeLocked?: boolean
   workspaceDir?:   string | null
   projectContext?: ProjectContext
   projectName?:    string
@@ -379,6 +380,7 @@ export async function createSession(params: StartPipelineParams): Promise<string
     pendingHumanOverrides: [],
     conversationHistory: [],
     budgetMode:          params.budgetMode ?? 'FULL',
+    budgetModeLocked:    params.budgetModeLocked ?? false,
     createdAt:           Date.now(),
     updatedAt:           Date.now(),
   }
@@ -799,6 +801,10 @@ function recordAndRefreshBudget(
 
   getBudgetStatus(state.userId, state.sessionId)
     .then(budget => {
+      // Benchmark arms pin budgetMode as part of their experimental condition.
+      // Without this guard the poller resets it to FULL mid-run and the arm
+      // silently changes identity.
+      if (state.budgetModeLocked) return
       if (budget.mode !== state.budgetMode) {
         state.budgetMode = budget.mode
         saveSessionState(state).catch(() => {})
@@ -1304,8 +1310,17 @@ export async function runPipeline(
 
         emit({ type: 'hunks_merged', resolved, conflicts })
 
-        if (conflicts.length > 0) {
+        // CRUCIBLE_DISABLE_CROSS_REVIEW is a benchmark ablation (arm A6). It
+        // keeps both reviewers but removes the mutual-evaluation step, so
+        // conflicts go straight to the human/auto gate. This isolates the
+        // contribution of cross-validation specifically.
+        const crossReviewDisabled = process.env.CRUCIBLE_DISABLE_CROSS_REVIEW === '1'
+
+        if (conflicts.length > 0 && !crossReviewDisabled) {
           state = await transition(state, 'phase3_cross_review')
+        } else if (conflicts.length > 0) {
+          state = await transition(state, 'phase3_micro_gate')
+          return
         } else {
           state = await transition(state, 'phase3_patching')
         }
