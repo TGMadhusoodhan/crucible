@@ -1,20 +1,19 @@
 # Current Build Step
-Step: PROMPT 13 — Headless benchmark harness
+Step: Scorer bug fixes + usage method-tagging
 Status: COMPLETE
-Started: 2026-07-07
-Last Updated: 2026-07-07
+Started: 2026-08-04
+Last Updated: 2026-08-04
 
 ## What Is Done In This Step
-- scripts/bench.mts: headless pipeline autopilot + baseline mode
-- scripts/score.mts: tsc + vitest scorer → score.json
-- scripts/compare.mts: markdown comparison table from 2+ score.json files
-- bench/job-queue/task.md: fixture task with 5 deliberate ambiguities
-- bench/job-queue/bench-tests/queue.test.ts: 10 acceptance tests
-- npm scripts: bench, bench:score, bench:compare
-- tsc clean (0 errors), 107/107 tests pass
+- PART A: fixed scripts/score.mts A1 (vitest path), A2 (global tsc diagnostics + exit-code
+  guard + tscExitCode), A3 (@types/node / resilient filtered install before parallel tsc+vitest).
+  Re-scored smoke-01: testsTotal 11, collectionFailed=false, compiles=false, tscErrors=3, tscExitCode=2.
+- PART B: per-call `method` tag on central usage capture (UsageReport, wrappers, think emits,
+  types, orchestrator recordAndRefreshBudget, usage_update SSE event); bench.mts compute.callsByMethod.
+- tsc clean; 107/107 unit tests pass; runtime check confirms one usage record per API call.
 
 ## What Remains In This Step
-- Nothing. Ready to run against live models.
+- Nothing. (No paid benchmark run performed, per task instructions.)
 
 ## Blockers
 - None

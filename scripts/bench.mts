@@ -317,6 +317,7 @@ interface RunMetrics {
   hunksApplied:     number
   repairsTriggered: number
   modelCalls:       number
+  callsByMethod:    Record<string, number>
   roundsPerFile:    Record<string, number>
   autoDecisions:    AutoDecision[]
   phaseLatencies:   Record<string, number>
@@ -348,6 +349,7 @@ async function runHeadless(params: {
   let hunksApplied     = 0
   let repairsTriggered = 0
   let modelCalls       = 0
+  const callsByMethod: Record<string, number> = {}
   const roundsPerFile: Record<string, number> = {}
 
   // ── Session setup ─────────────────────────────────────────────────────────
@@ -402,6 +404,7 @@ async function runHeadless(params: {
         cacheReadTokens  += e.cacheReadTokens  ?? 0
         cacheWriteTokens += e.cacheWriteTokens ?? 0
         modelCalls       += 1
+        callsByMethod[e.method] = (callsByMethod[e.method] ?? 0) + 1
         break
 
       case 'file_accepted': {
@@ -542,6 +545,7 @@ async function runHeadless(params: {
     hunksApplied,
     repairsTriggered,
     modelCalls,
+    callsByMethod,
     roundsPerFile,
     autoDecisions,
     phaseLatencies,
@@ -657,7 +661,24 @@ async function main() {
   const resolved = resolveArm(opts)
   log(`Arm: ${resolved.arm}`)
 
-  const taskDescription = fs.readFileSync(taskFile, 'utf8')
+  const rawTask = fs.readFileSync(taskFile, 'utf8')
+
+  // A contract.d.ts next to the task file is authoritative — method names,
+  // parameter order, and export names are not negotiable. The task markdown only
+  // *references* it, so its contents were never reaching the model; inject them
+  // in full. contractInjected/contractPath go into run.json so it is verifiable
+  // the model actually received the contract.
+  const contractPath     = path.join(path.dirname(taskFile), 'contract.d.ts')
+  const contractInjected = fs.existsSync(contractPath)
+  const taskDescription  = contractInjected
+    ? `${rawTask}\n\n## REQUIRED INTERFACE CONTRACT\n` +
+      `The implementation MUST match these signatures exactly. Method names, ` +
+      `parameter order, and export names are not negotiable. Do not rename.\n\n` +
+      '```ts\n' + fs.readFileSync(contractPath, 'utf8').trim() + '\n```\n'
+    : rawTask
+  const contractMeta = { contractInjected, contractPath: contractInjected ? contractPath : null }
+  if (contractInjected) log(`Contract injected from ${contractPath}`)
+
   const resultsRoot     = 'bench-results'
 
   // Determine the output directory upfront so that even a crashed run leaves a
@@ -697,6 +718,7 @@ async function main() {
         provider,
         modelId,
         taskFile,
+        ...contractMeta,
         startedAt:           new Date(Date.now() - result.wallClockMs).toISOString(),
         completedAt:         new Date().toISOString(),
         wallClockMs:         result.wallClockMs,
@@ -711,6 +733,7 @@ async function main() {
           cacheReadTokens:  0,
           cacheWriteTokens: 0,
           modelCalls:       1,
+          callsByMethod:    { generate: 1 },   // baseline = one direct generation call
         },
         sampling:       describeSampling(),
         modelSnapshots: { baseline: modelId },
@@ -744,6 +767,7 @@ async function main() {
       arm:                 resolved.arm,
       runId,
       taskFile,
+      ...contractMeta,
       coder:               slots.coder,
       r1:                  slots.r1,
       r2:                  slots.r2,
@@ -772,6 +796,7 @@ async function main() {
         cacheReadTokens:  metrics.cacheReadTokens,
         cacheWriteTokens: metrics.cacheWriteTokens,
         modelCalls:       metrics.modelCalls,
+        callsByMethod:    metrics.callsByMethod,   // e.g. { reviewAndPatch: 14, generate: 6, ... }
       },
       sampling:            describeSampling(),
       modelSnapshots:      { coder: slots.coder, r1: slots.r1, r2: slots.r2 },
@@ -792,6 +817,7 @@ async function main() {
       arm:       resolved.arm,
       runId:     resolved.mode === 'baseline' ? `${runId}-baseline` : runId,
       taskFile,
+      ...contractMeta,
       slots,
       error:     err instanceof Error ? err.message : String(err),
       failedAt:  new Date().toISOString(),

@@ -899,3 +899,113 @@ Full rewrite of Phase 3 review/patch loop to fix convergence failures.
 
 ### Left Off At
 - tsc: 0 errors. 107/107 tests pass. PROMPT 13 complete.
+
+## Session 2026-08-03
+### Completed
+- Centralized token-usage capture so no phase can silently escape budget tracking.
+  Previously only 2 phase-1 think calls + file generation were recorded; alignment,
+  spec+manifest, all review/cross-review calls, patch apply, output-gate fix, and
+  JSON-repair follow-ups spent real tokens that were never counted.
+### Files Modified
+- `src/lib/adapters/base.ts` — added `setUsageEmitter`/`emitUsage`; split the two
+  provider primitives into abstract `completeRaw`/`streamRaw` (return usage) behind
+  concrete emitting wrappers `completeNonStreaming`/`stream`. All non-think API calls
+  now report usage centrally.
+- `src/lib/adapters/claude.ts` — `completeRaw`/`streamRaw`; `usageFromMessage` normalizer;
+  `think` + free-form conversion emit real input/output usage.
+- `src/lib/adapters/openai-compatible.ts` — `completeRaw`/`streamRaw`; `usageFromResponse`
+  helper; `think` + conversion emit usage. Covers deepseek/mistral/openai/openrouter/groq/together/zai.
+- `src/lib/adapters/google.ts` — `geminiGenerate` now returns split usage; `completeRaw`/
+  `streamRaw`; `think` + conversion emit usage.
+- `src/lib/adapters/cli-local.ts` — `completeRaw`/`streamRaw`. Subscription CLIs report zero
+  tokens (genuinely cannot report; estimateCost already 0) — the one honest non-reporter.
+- `src/types/index.ts` — added `setUsageEmitter` to the `ModelAdapter` interface.
+- `src/lib/pipeline/orchestrator.ts` — wired `setUsageEmitter` right after each `getAdapter`
+  (runPipeline coder/r1/r2 + applyOutputFix); removed the now-redundant manual
+  recordAndRefreshBudget calls for phase-1 think and file generation (prevents double count);
+  dropped the unused `estimateTokens` import.
+### Decisions Made
+- Usage captured at the two primitive boundaries + think(), not per-call-site — see D019.
+### Left Off At
+- tsc: 0 errors. 107/107 unit tests pass. Usage tracking now complete across all phases.
+
+## Session 2026-08-04 (scorer bugs + usage method-tagging)
+### Completed
+- PART A — fixed three scorer bugs in scripts/score.mts and re-scored bench-results/smoke-01:
+  - A1 doubled vitest output path → path.resolve (report now read correctly; testsTotal 0→11).
+  - A2 tsc global diagnostics (e.g. TS2688) now counted; disagreement guard logs when tsc
+    exits non-zero with 0 parsed diagnostics; compiles=false whenever exitCode!=0; added
+    tscExitCode to ScoreJson (now compiles=false/tscErrors=3/tscExitCode=2, was falsely clean).
+  - A3 @types/node ensured. Discovered the generated project's hallucinated jest/ts-jest/@babel
+    devDeps abort `npm install` entirely (ETARGET), so the literal targeted install can't run.
+    Added installDeps(): one resilient install before the parallel tsc/vitest run that filters
+    out test-runner/transpiler devDeps (kept @types/* + typescript), adds @types/node + vitest,
+    then restores the generated manifest. Fixes the empty-node_modules → TS2688 and the
+    tsc/vitest install race. smoke-01 now scores 0/11 with 3 real tsc errors, collectionFailed=false.
+- PART B — added per-call `method` tagging to central usage capture:
+  - base.ts UsageReport {…StreamUsage, method}; emitUsage(u, method); completeNonStreaming/stream
+    wrappers take a method arg; every call site passes its method (main + `:repair` for follow-ups).
+  - think emits 'think' directly (claude/openai/google); cli-local think/chat flow through the wrapper.
+  - types: usage_update SSE event + ModelAdapter.setUsageEmitter now carry method.
+  - orchestrator: recordAndRefreshBudget takes method → forwards to usage_update.
+  - bench.mts: compute.callsByMethod (Record<method,count>) in run.json; baseline = {generate:1}.
+### Verification
+- tsc clean; 107/107 unit tests pass. Runtime check: 4 API calls → 4 usage records, correct
+  method each, repair is a separate record — exactly one record per call, no double count.
+### Left Off At
+- Both parts complete and verified. No paid benchmark run performed (per task).
+
+## Session 2026-08-04 (record manifest-install defect)
+### Completed
+- scripts/score.mts installDeps() now surfaces a broken generated package.json instead of
+  silently repairing it: probes the ORIGINAL manifest first, records the outcome, parses
+  unresolvable package names (ETARGET/E404/ENOVERSIONS), then applies the filtered repair.
+- ScoreJson gained manifestInstalls, unresolvableDeps[], manifestRepairApplied; loud log when
+  the manifest does not install. Re-scored smoke-01: manifestInstalls=false,
+  unresolvableDeps=["@babel/helper-plugin-utils"], manifestRepairApplied=true (scoring still
+  proceeded: compiles=false, tscErrors=3, tests 0/11).
+### Verification
+- tsc clean; 107/107 unit tests pass; smoke-01 re-scored (no API calls).
+
+## Session 2026-08-04 (acceptance tests now actually execute)
+### Completed
+- scripts/score.mts: fixed two faults that meant ZERO acceptance tests executed (the prior
+  "0 passed of 11" was not a measurement):
+  (a) projectDir is now absolute (path.resolve) — a relative --root was joined onto the
+      already-cwd'd project dir, producing a doubled path with no tests. RUN line now shows
+      the single absolute root (logged as `[vitest] root=…`).
+  (b) The scorer writes its OWN vitest config (root + include pinned to the project) and passes
+      it via --config, so vitest no longer inherits crucible's root config
+      (include: test/unit/**/*.test.ts).
+  - Hard guard: collectionFailed when vitest prints "No test files found", or testsCollected===0,
+    or testsCollected !== testsExpected (# of `it(` in the task's bench-tests). Loud log
+    "!! ACCEPTANCE TESTS DID NOT EXECUTE - this run has no correctness signal"; pass rate is
+    N/A (0, costPerTestPassed null) whenever collection failed.
+  - ScoreJson: added testsCollected + testsExpected.
+- Re-scored smoke-01: root single/absolute, collected=11/11, 0 passed/11 failed (real failures,
+  e.g. q.enqueue is not a function), collectionFailed=false, passRate trustworthy.
+  Note: original manifest now installs in this environment (manifestInstalls=true, unresolvableDeps=[]);
+  the manifest-defect machinery still fires when an install genuinely fails.
+### Verification
+- tsc clean; 107/107 unit tests pass; smoke-01 re-scored (no API calls).
+
+## Session 2026-08-04 (inject contract into prompt + verify methods on instance)
+### Completed
+- ROOT CAUSE: contract.d.ts was referenced in task.md but its CONTENTS never reached the model;
+  bench.mts read only the task markdown. smoke-01's queue named methods enqueueJob/getJobs/
+  cancelJob vs the contract's enqueue/listJobs/cancel — all 11 tests failed on naming, yet
+  contractViolation was FALSE because the createQueue import itself succeeded.
+- scripts/bench.mts: when a contract.d.ts sits next to the task file, its full contents are now
+  appended to the task description under a "## REQUIRED INTERFACE CONTRACT" heading (names/params/
+  exports non-negotiable). run.json records contractInjected + contractPath (baseline, pipeline,
+  and failure artifacts). Verified: augmented task 4708→7885 chars, contains the exact enqueue sig.
+- scripts/score.mts: added a runtime contract check — after install it imports the generated
+  src/index, calls createQueue({maxWorkers:1}), and verifies each JobQueue method from contract.d.ts
+  exists as a function on the instance (typeof instance[m] === 'function' → walks the prototype
+  chain, unlike Object.keys). ScoreJson gained contractMethodsMissing[]; contractViolation is TRUE
+  whenever it is non-empty (a run that imports but lacks contract methods is a contract violation,
+  not an ordinary test failure).
+- Re-scored smoke-01: contractMethodsMissing=["enqueue","listJobs","cancel"], contractViolation=true
+  (collected=11/11, passRate untouched at 0).
+### Verification
+- tsc clean; 107/107 unit tests pass; smoke-01 re-scored (no API calls).

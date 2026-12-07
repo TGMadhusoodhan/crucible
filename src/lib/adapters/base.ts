@@ -53,6 +53,13 @@ export interface StreamUsage {
   cacheWriteTokens: number
 }
 
+// One usage record emitted per API call. `method` identifies which adapter
+// method spent the tokens (think, chat, reviewAndPatch, generate, …) so cost can
+// be attributed per phase and a per-method call breakdown is possible.
+export interface UsageReport extends StreamUsage {
+  method: string
+}
+
 // ─── Shared cost calculator ───────────────────────────────────────────────────
 // Single source of truth — used by both budget/index.ts and orchestrator.ts.
 // tokensIn must be the TOTAL input count (uncached + cached) so that
@@ -999,13 +1006,46 @@ export abstract class BaseAdapter implements ModelAdapter {
     this.retryEmitter = fn
   }
 
+  // ─── Central usage capture ─────────────────────────────────────────────────
+  // Set by the orchestrator immediately after adapter creation. EVERY API call
+  // that spends tokens flows through the two primitives below (or through think),
+  // so wiring this emitter once records usage for every phase — no per-call-site
+  // recording that a future code path could silently skip. Each report carries
+  // the `method` that spent the tokens so cost is attributable per phase.
+  usageEmitter?: (u: UsageReport) => void
+  setUsageEmitter(fn: NonNullable<BaseAdapter['usageEmitter']>): void {
+    this.usageEmitter = fn
+  }
+  protected emitUsage(u: StreamUsage, method: string): void {
+    this.usageEmitter?.({ ...u, method })
+  }
+
   // ─── Provider-specific primitives (implemented by concrete adapters) ───────
-  // A single non-streaming completion — used for the JSON-returning calls below.
-  protected abstract completeNonStreaming(systemPrompt: string, userMsg: string): Promise<string>
+  // Raw variants make the real API call and return token usage. The public
+  // completeNonStreaming()/stream() wrappers below invoke them and emit usage
+  // centrally, so adapters never have to remember to report.
+  // A single non-streaming completion — used for the JSON-returning calls.
+  protected abstract completeRaw(systemPrompt: string, userMsg: string): Promise<{ text: string; usage: StreamUsage }>
   // A streaming completion — returns real token usage from the provider's API.
   // Retry for streaming calls is handled at the generate()/applyPatch()/fixFile()
   // level in BaseAdapter so the token accumulator can be reset on each attempt.
-  protected abstract stream(systemPrompt: string, userMsg: string, onToken: (token: string) => void): Promise<StreamUsage>
+  protected abstract streamRaw(systemPrompt: string, userMsg: string, onToken: (token: string) => void): Promise<StreamUsage>
+
+  // ─── Emitting wrappers — the only way callers reach the provider API ───────
+  // Every review/spec/alignment/repair call goes through completeNonStreaming;
+  // every generate/patch/fix call goes through stream. Emitting here means usage
+  // is captured centrally for all of them (including parseWithRepair follow-ups).
+  // `method` names the calling adapter method for per-phase attribution.
+  protected async completeNonStreaming(systemPrompt: string, userMsg: string, method: string): Promise<string> {
+    const { text, usage } = await this.completeRaw(systemPrompt, userMsg)
+    this.emitUsage(usage, method)
+    return text
+  }
+  protected async stream(systemPrompt: string, userMsg: string, onToken: (token: string) => void, method: string): Promise<StreamUsage> {
+    const usage = await this.streamRaw(systemPrompt, userMsg, onToken)
+    this.emitUsage(usage, method)
+    return usage
+  }
 
   estimateCost(inputTokens: number, outputTokens: number): number {
     const id = this.getModelId()
@@ -1055,7 +1095,7 @@ export abstract class BaseAdapter implements ModelAdapter {
     ].join('\n')
     let raw: string
     try {
-      raw = await this.completeNonStreaming(PROPOSE_SPEC_MANIFEST_SYSTEM_PROMPT, userMsg)
+      raw = await this.completeNonStreaming(PROPOSE_SPEC_MANIFEST_SYSTEM_PROMPT, userMsg, 'proposeSpecAndManifest')
     } catch (err) {
       throw this.wrapPhaseError(err, 'proposeSpecAndManifest')
     }
@@ -1066,7 +1106,8 @@ export abstract class BaseAdapter implements ModelAdapter {
         raw,
         specAndManifestOutputSchema as z.ZodSchema<{ spec: Record<string, unknown>; manifest: Record<string, unknown> }>,
         (err) => this.completeNonStreaming(PROPOSE_SPEC_MANIFEST_SYSTEM_PROMPT,
-          `Your previous response could not be parsed. Error: ${err}\nOriginal task:\n${userMsg}\n\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`),
+          `Your previous response could not be parsed. Error: ${err}\nOriginal task:\n${userMsg}\n\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`,
+          'proposeSpecAndManifest:repair'),
         'proposeSpecAndManifest',
         (reason) => dbg.phase2('json-repair', { reason, model: this.getModelId() }),
       )
@@ -1156,7 +1197,7 @@ export abstract class BaseAdapter implements ModelAdapter {
           usage = await this.stream(GENERATION_SYSTEM_PROMPT, userMsg, (token) => {
             code += token
             onToken(token)
-          })
+          }, 'generate')
         },
         this.retryEmitter,
       )
@@ -1223,14 +1264,15 @@ export abstract class BaseAdapter implements ModelAdapter {
           '\nCODE (line numbers are display-only — do NOT include them in original_code/fixed_code):\n' + numberedCode,
           severityBlock,
         ].filter(Boolean).join('\n')
-        const raw = await this.completeNonStreaming(REVIEW_AND_PATCH_SYSTEM_PROMPT, userMsg)
+        const raw = await this.completeNonStreaming(REVIEW_AND_PATCH_SYSTEM_PROMPT, userMsg, 'reviewAndPatch')
 
         let hunksRaw: ReviewHunk[]
         try {
           hunksRaw = await parseWithRepair(
             raw, reviewHunksStrictSchema,
             (err) => this.completeNonStreaming(REVIEW_AND_PATCH_SYSTEM_PROMPT,
-              `Your previous response could not be parsed as a JSON array of review hunks. Error: ${err}\n\nRespond with ONLY the corrected JSON array, no markdown fences, no prose. If there are no issues respond with [].`),
+              `Your previous response could not be parsed as a JSON array of review hunks. Error: ${err}\n\nRespond with ONLY the corrected JSON array, no markdown fences, no prose. If there are no issues respond with [].`,
+              'reviewAndPatch:repair'),
             phase,
             (reason) => dbg.review('json-repair', { reason, model: this.getModelId() }),
           )
@@ -1259,14 +1301,15 @@ export abstract class BaseAdapter implements ModelAdapter {
           `[\n${prevBlock}\n]`,
           '\nCURRENT FILE (after patches — line numbers are display-only):\n' + numberedCode,
         ].filter(Boolean).join('\n')
-        const raw = await this.completeNonStreaming(REVIEW_AND_PATCH_REVERIFY_SYSTEM_PROMPT, userMsg)
+        const raw = await this.completeNonStreaming(REVIEW_AND_PATCH_REVERIFY_SYSTEM_PROMPT, userMsg, 'reviewAndPatch')
 
         let validated: z.infer<typeof reReviewResponseSchema>
         try {
           validated = await parseWithRepair(
             raw, reReviewResponseSchema,
             (err) => this.completeNonStreaming(REVIEW_AND_PATCH_REVERIFY_SYSTEM_PROMPT,
-              `Your previous response could not be parsed as a re-review JSON object. Error: ${err}\n\nRespond with ONLY the corrected JSON { verdicts: [...], new_issues: [...] }, no markdown fences, no prose.`),
+              `Your previous response could not be parsed as a re-review JSON object. Error: ${err}\n\nRespond with ONLY the corrected JSON { verdicts: [...], new_issues: [...] }, no markdown fences, no prose.`,
+              'reviewAndPatch:repair'),
             `${phase}:reReview`,
             (reason) => dbg.review('json-repair', { reason, model: this.getModelId() }),
           )
@@ -1302,12 +1345,13 @@ export abstract class BaseAdapter implements ModelAdapter {
     ].join('\n')
     const phase = `crossReview:${conflict.id}`
     try {
-      const raw = await this.completeNonStreaming(CROSS_REVIEW_SYSTEM_PROMPT, userMsg)
+      const raw = await this.completeNonStreaming(CROSS_REVIEW_SYSTEM_PROMPT, userMsg, 'crossReview')
       try {
         const validated = await parseWithRepair(
           raw, crossReviewResponseSchema,
           (err) => this.completeNonStreaming(CROSS_REVIEW_SYSTEM_PROMPT,
-            `Your previous response could not be parsed. Error: ${err}\nOriginal request:\n${userMsg}\n\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`),
+            `Your previous response could not be parsed. Error: ${err}\nOriginal request:\n${userMsg}\n\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`,
+            'crossReview:repair'),
           phase,
           (reason) => dbg.review('json-repair', { reason, model: this.getModelId() }),
         )
@@ -1352,7 +1396,7 @@ export abstract class BaseAdapter implements ModelAdapter {
           usage = await this.stream(APPLY_PATCH_SYSTEM_PROMPT, userMsg, (token) => {
             code += token
             onToken(token)
-          })
+          }, 'applyPatch')
         },
         this.retryEmitter,
       )
@@ -1393,7 +1437,7 @@ export abstract class BaseAdapter implements ModelAdapter {
           usage = await this.stream(FIX_FILE_SYSTEM_PROMPT, userMsg, (token) => {
             updated += token
             onToken(token)
-          })
+          }, 'fixFile')
         },
         this.retryEmitter,
       )

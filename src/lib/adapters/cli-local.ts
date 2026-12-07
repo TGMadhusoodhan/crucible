@@ -302,27 +302,29 @@ export class CliLocalAdapter extends BaseAdapter {
 
   estimateCost(_inputTokens: number, _outputTokens: number): number { return 0 }
 
-  // ─── completeNonStreaming — transport primitive ──────────────────────────────
+  // ─── completeRaw — transport primitive ───────────────────────────────────────
+  // CLI subscription backends are not billed per token and their JSON envelopes
+  // carry no usage counts, so usage is reported as zero — this is the one adapter
+  // that genuinely cannot report real usage. estimateCost() also returns 0.
 
-  protected async completeNonStreaming(systemPrompt: string, userMsg: string): Promise<string> {
+  protected async completeRaw(systemPrompt: string, userMsg: string): Promise<{ text: string; usage: StreamUsage }> {
     const release = await this.semaphore.acquire()
     try {
-      if (this.cliProvider === 'claude-code') {
-        return await this.claudeComplete(systemPrompt, userMsg)
-      } else {
-        return await this.codexComplete(systemPrompt, userMsg)
-      }
+      const text = this.cliProvider === 'claude-code'
+        ? await this.claudeComplete(systemPrompt, userMsg)
+        : await this.codexComplete(systemPrompt, userMsg)
+      return { text, usage: { tokensIn: 0, tokensOut: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } }
     } finally {
       release()
     }
   }
 
-  // ─── stream — transport primitive ───────────────────────────────────────────
+  // ─── streamRaw — transport primitive ─────────────────────────────────────────
   // CLI backends are reviewer-only; generate/applyPatch/fixFile (coder ops) are
-  // never called on them. stream() is implemented for interface compliance only.
+  // never called on them. streamRaw() is implemented for interface compliance only.
   // Uses the same non-streaming path and emits output as a single token batch.
 
-  protected async stream(
+  protected async streamRaw(
     systemPrompt: string,
     userMsg:      string,
     onToken:      (token: string) => void,
@@ -415,7 +417,7 @@ export class CliLocalAdapter extends BaseAdapter {
   async think(taskDescription: string, contextText?: string): Promise<ThinkingOutput> {
     const prompt = buildThinkingPrompt(taskDescription, contextText)
     // completeNonStreaming handles the semaphore — don't acquire again here
-    const raw = await this.completeNonStreaming(THINKING_SYSTEM_PROMPT, prompt)
+    const raw = await this.completeNonStreaming(THINKING_SYSTEM_PROMPT, prompt, 'think')
 
     const output = parseThinkingOutput(raw, this.cliProvider, this.modelId, 0)
     if (isUnparseableThinkingOutput(output)) {
@@ -426,7 +428,8 @@ export class CliLocalAdapter extends BaseAdapter {
           // reuse thinkingOutputSchema inline
           (await import('@/types')).thinkingOutputSchema,
           (err) => this.completeNonStreaming(THINKING_SYSTEM_PROMPT,
-            `Your previous response could not be parsed as JSON. Error: ${err}\nTask: ${taskDescription.slice(0, 300)}\n\nRespond with ONLY the required JSON — no markdown fences, no prose.`),
+            `Your previous response could not be parsed as JSON. Error: ${err}\nTask: ${taskDescription.slice(0, 300)}\n\nRespond with ONLY the required JSON — no markdown fences, no prose.`,
+            'think:repair'),
           'think',
         )
         return { ...repaired, provider: this.cliProvider, model_id: this.modelId, tokens_used: 0 }
@@ -446,14 +449,15 @@ export class CliLocalAdapter extends BaseAdapter {
     round:           1 | 2,
   ): Promise<AlignmentMessage> {
     const prompt = buildAlignmentPrompt(round, taskDescription, myThinking, otherThinking)
-    const raw    = await this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT, prompt)
+    const raw    = await this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT, prompt, 'chat')
 
     let validated
     try {
       validated = await parseWithRepair(
         raw, alignmentOutputSchema,
         (err) => this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT,
-          `Your previous response could not be parsed. Error: ${err}\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`),
+          `Your previous response could not be parsed. Error: ${err}\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`,
+          'chat:repair'),
         'chat',
       )
     } catch {

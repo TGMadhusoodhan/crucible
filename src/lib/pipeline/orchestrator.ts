@@ -3,6 +3,7 @@ import path from 'path'
 import { eq } from 'drizzle-orm'
 import { getAdapter } from '@/lib/adapters'
 import { computeCostUsd } from '@/lib/adapters/base'
+import type { UsageReport } from '@/lib/adapters/base'
 import { getBudgetStatus, recordUsage } from '@/lib/budget'
 import { decrypt } from '@/lib/crypto'
 import { db, schema } from '@/lib/db'
@@ -10,7 +11,6 @@ import { dbg } from '@/lib/debug'
 import { appendSessionLog, logBudgetModeChange, logPause, logPlay, logStop } from '@/lib/memory/session-log'
 import { capturePipelineError } from '@/lib/sentry'
 import { generateId } from '@/lib/utils'
-import { estimateTokens } from '@/lib/utils/tokens'
 import { mergeReviewHunks, applyResolvedHunks } from '@/lib/utils/hunk-merge'
 import { prepareWorkspaceForSession, readWorkspaceFile, writeAcceptedFile } from '@/lib/workspace'
 import {
@@ -733,6 +733,15 @@ export async function applyOutputFix(
   if (currentCode === undefined) throw new Error(`File not found in accepted output: ${filename}`)
 
   const coderAdapter = getAdapter(state.config.coderProvider, state.config.coderModelId, state.config.coderApiKey)
+  // Wire usage capture so the output-gate fix is recorded like every other API call.
+  const broadcast = (event: SSEEvent): void => {
+    for (const fn of [...(subscriberStore.get(sessionId) ?? [])]) {
+      try { fn(event) } catch { /* closed connection */ }
+    }
+  }
+  coderAdapter.setUsageEmitter(u =>
+    recordAndRefreshBudget(state, state.config.coderProvider, state.config.coderModelId,
+      u.method, u.tokensIn, u.tokensOut, broadcast, u.cacheReadTokens, u.cacheWriteTokens))
   const { code } = await coderAdapter.fixFile(filename, currentCode, instruction, () => {})
 
   state.acceptedFiles[filename] = code
@@ -784,6 +793,7 @@ function recordAndRefreshBudget(
   state:             PipelineSessionState,
   provider:          Provider,
   modelId:           string,
+  method:            string,
   tokensIn:          number,
   tokensOut:         number,
   emit:              (event: SSEEvent) => void,
@@ -793,11 +803,12 @@ function recordAndRefreshBudget(
   recordUsage(state.userId, state.sessionId, provider, modelId, tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens)
     .catch(err => console.error('[budget] recordUsage failed:', err))
 
-  // Emit live cost + cache efficiency metrics to the UI.
+  // Emit live cost + cache efficiency metrics to the UI. `method` lets consumers
+  // (e.g. the bench harness) attribute each call to the phase that spent it.
   const cr = cacheReadTokens  ?? 0
   const cw = cacheWriteTokens ?? 0
   const costUsd = computeCostUsd(modelId, tokensIn, tokensOut, cr, cw)
-  emit({ type: 'usage_update', provider, modelId, tokensIn, tokensOut, cacheReadTokens: cr, cacheWriteTokens: cw, costUsd })
+  emit({ type: 'usage_update', provider, modelId, method, tokensIn, tokensOut, cacheReadTokens: cr, cacheWriteTokens: cw, costUsd })
 
   getBudgetStatus(state.userId, state.sessionId)
     .then(budget => {
@@ -939,6 +950,16 @@ export async function runPipeline(
     r1Adapter.setRetryEmitter(makeRetryEmit(config.r1Provider))
     r2Adapter.setRetryEmitter(makeRetryEmit(config.r2Provider))
 
+    // Wire usage emitters — the single place every adapter's token spend is
+    // recorded. Any API call in any phase (think, alignment, spec, review,
+    // cross-review, generate, patch, fix, JSON-repair) reports through here, so
+    // budget tracking can't silently miss a call site the way per-phase recording did.
+    const makeUsageEmit = (provider: Provider, modelId: string) => (u: UsageReport) =>
+      recordAndRefreshBudget(state!, provider, modelId, u.method, u.tokensIn, u.tokensOut, emit, u.cacheReadTokens, u.cacheWriteTokens)
+    coderAdapter.setUsageEmitter(makeUsageEmit(config.coderProvider, config.coderModelId))
+    r1Adapter.setUsageEmitter(makeUsageEmit(config.r1Provider, config.r1ModelId))
+    r2Adapter.setUsageEmitter(makeUsageEmit(config.r2Provider, config.r2ModelId))
+
   const maybeStop = async (): Promise<boolean> => {
     const signal = await checkControl(sessionId)
     if (signal === 'stop') {
@@ -976,11 +997,9 @@ export async function runPipeline(
         r1Qs:     result.r1.questions.length,
         r2Qs:     result.r2.questions.length,
       })
-      const taskTokens = estimateTokens(state.taskDescription)
-      recordAndRefreshBudget(state, config.r1Provider, config.r1ModelId,
-        taskTokens, result.r1.tokens_used, emit)
-      recordAndRefreshBudget(state, config.r2Provider, config.r2ModelId,
-        taskTokens, result.r2.tokens_used, emit)
+      // Usage for both think() calls is recorded centrally via the wired usage
+      // emitters (real input/output split from the provider), so no manual
+      // recordAndRefreshBudget here — doing so would double-count.
       state = await transition(state, 'phase1_5_alignment')
     } catch (err) {
       await handleError(state, err, emit)
@@ -1260,11 +1279,8 @@ export async function runPipeline(
           sessionRegistry,
         )
         state.currentFileCode = genResult.code
-        recordAndRefreshBudget(
-          state, config.coderProvider, config.coderModelId,
-          genResult.tokensIn, genResult.tokensOut, emit,
-          genResult.cacheReadTokens, genResult.cacheWriteTokens,
-        )
+        // Generation usage is recorded centrally via the coder's wired usage
+        // emitter (stream() reports it). Recording here too would double-count.
         state = await transition(state, 'phase3_reviewing')
       } catch (err) {
         await handleError(state, err, emit)

@@ -441,6 +441,17 @@ export interface ModelAdapter {
   // Wire SSE retry notifications (called once by the orchestrator after adapter creation)
   setRetryEmitter(fn: (attempt: number, delayMs: number) => void): void
 
+  // Wire central usage capture (called once by the orchestrator after adapter creation).
+  // Every token-spending API call the adapter makes reports through this so budget
+  // tracking cannot miss a call site. Shape mirrors StreamUsage in adapters/base.ts.
+  setUsageEmitter(fn: (u: {
+    tokensIn:         number
+    tokensOut:        number
+    cacheReadTokens:  number
+    cacheWriteTokens: number
+    method:           string   // which adapter method spent the tokens
+  }) => void): void
+
   // Metadata
   getProvider(): Provider
   getModelId(): string
@@ -757,7 +768,7 @@ export type SSEEvent =
   | { type: 'verify_result';         filename: string; ok: boolean; errors: string[] }
   | { type: 'hunks_dropped';         filename: string; count: number; reasons: string[] }
   | { type: 'provider_retry';        provider: Provider; attempt: number; delayMs: number }
-  | { type: 'usage_update';          provider: Provider; modelId: string; tokensIn: number; tokensOut: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number }
+  | { type: 'usage_update';          provider: Provider; modelId: string; method: string; tokensIn: number; tokensOut: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number }
   | { type: 'budget_degradation';   reason: string; skipped: string[] }
   | { type: 'budget_gate';          filename: string; fileIndex: number; totalFiles: number; spentUsd: number; remainingUsd: number; estimatedFileUsd: number }
   | { type: 'github_push_success';  sha: string; branch: string; url: string }

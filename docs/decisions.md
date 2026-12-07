@@ -109,3 +109,36 @@ per-project configuration.
 **Reason:** V3's whole premise is DeepSeek generates, two *different* models review. Making the coder
 configurable would reopen a design question that's already been settled.
 **Date:** 2026-07-05
+
+## D019 — Token usage is captured centrally at the adapter primitive boundary
+**Decision:** Every token-spending API call reports through a single `usageEmitter` on
+`BaseAdapter`. The two provider primitives are split into abstract `completeRaw`/`streamRaw`
+(which return real usage) wrapped by concrete `completeNonStreaming`/`stream` that emit before
+returning. `think()` — the only method that calls the provider API directly — emits explicitly.
+The orchestrator wires the emitter to `recordAndRefreshBudget` once per adapter, immediately
+after `getAdapter`. Manual per-phase `recordAndRefreshBudget` calls (phase-1 think ×2, file
+generation) were removed to avoid double counting.
+**Reason:** Recording at individual call sites left alignment, spec+manifest, all review and
+cross-review calls, patch apply, the output-gate fix, and JSON-repair follow-ups uncounted, so
+cost/budget were substantially undercounted. Capturing at the primitive boundary means a future
+call site cannot silently escape — if it spends tokens it goes through completeRaw/streamRaw and
+is recorded automatically. Real provider input/output/cache splits are used everywhere they exist;
+only the subscription CLI backends (claude-code, codex) report zero, and those are $0-cost by design.
+**Date:** 2026-08-03
+
+## D020 — Scorer installs a filtered toolchain before scoring; usage records carry `method`
+**Decision (scorer):** score.mts installs deps ONCE before the parallel tsc/vitest run, filtering
+the generated project's devDependencies down to @types/* + typescript (adding @types/node + vitest),
+then restores the original manifest. Global tsc diagnostics are counted, `compiles` is false whenever
+tsc exits non-zero, and `tscExitCode` is recorded. Vitest output path is absolute.
+**Reason:** Generated projects routinely pin hallucinated test-tooling versions (jest/ts-jest/@babel)
+that make `npm install` fail outright, leaving node_modules empty and tsc emitting a global TS2688 —
+which the old file-anchored regex missed, so the scorer falsely reported compiles=true while tsc
+exited 2. The scorer supplies its own runner (vitest), so those devDeps are noise. A parser that
+disagrees with the compiler must fail loudly, not silently.
+**Decision (usage):** Every usage record emitted by BaseAdapter carries a `method` tag naming the
+adapter method that spent the tokens; bench run.json exposes compute.callsByMethod.
+**Reason:** Central capture already prevents undercounting (D019); the method tag makes it directly
+checkable that review calls dominate cost, which was previously invisible (review = 74% of wall clock,
+0% of recorded cost). See [[D019]].
+**Date:** 2026-08-04

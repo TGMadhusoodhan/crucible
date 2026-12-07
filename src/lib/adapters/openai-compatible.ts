@@ -60,6 +60,7 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
       const text   = res.choices[0]?.message?.content ?? ''
       if (!text.trim()) throw new Error('empty response from model — retrying')
       const tokens = res.usage?.total_tokens ?? 0
+      this.emitUsage(this.usageFromResponse(res.usage), 'think')
 
       // If parseJSON returns null (no JSON found at all), try one repair call
       // before falling through to the prose-conversion path.
@@ -68,7 +69,8 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
           const repaired = await parseWithRepair(
             text, thinkingOutputSchema,
             (err) => this.completeNonStreaming(THINKING_SYSTEM_PROMPT,
-              `Your previous response could not be parsed as JSON. Error: ${err}\nTask: ${taskDescription.slice(0, 300)}\n\nRespond with ONLY the required JSON — no markdown fences, no prose.`),
+              `Your previous response could not be parsed as JSON. Error: ${err}\nTask: ${taskDescription.slice(0, 300)}\n\nRespond with ONLY the required JSON — no markdown fences, no prose.`,
+              'think:repair'),
             'think',
             (reason) => dbg.phase1('json-repair', { reason, model: this.modelId }),
           )
@@ -104,6 +106,7 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
       })
       const text   = res.choices[0]?.message?.content ?? ''
       const tokens = prevTokens + (res.usage?.total_tokens ?? 0)
+      this.emitUsage(this.usageFromResponse(res.usage), 'think')
       const converted = parseThinkingOutput(text, this.getProvider(), this.modelId, tokens)
       if (isUnparseableThinkingOutput(converted)) {
         return this.cleanFallback(taskDescription, tokens)
@@ -134,12 +137,13 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
   async chat(taskDescription: string, otherThinking: ThinkingOutput, myThinking: ThinkingOutput, round: 1 | 2): Promise<AlignmentMessage> {
     const prompt = buildAlignmentPrompt(round, taskDescription, myThinking, otherThinking, undefined, undefined)
     try {
-      const text = await this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT, prompt)
+      const text = await this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT, prompt, 'chat')
       if (!text.trim()) throw new Error('empty response from model — retrying')
       const validated = await parseWithRepair(
         text, alignmentOutputSchema,
         (err) => this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT,
-          `Your previous response could not be parsed. Error: ${err}\nOriginal request:\n${prompt.slice(0, 500)}\n\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`),
+          `Your previous response could not be parsed. Error: ${err}\nOriginal request:\n${prompt.slice(0, 500)}\n\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`,
+          'chat:repair'),
         'chat',
         (reason) => dbg.align('json-repair', { reason, model: this.modelId }),
       )
@@ -151,10 +155,24 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
 
   // ─── Provider primitives ────────────────────────────────────────────────────
 
+  // OpenAI-compatible usage: prompt_tokens is the TOTAL input (cached included),
+  // so it maps straight onto tokensIn. cached_tokens (when the provider supports
+  // prefix caching) is reported under prompt_tokens_details.
+  protected usageFromResponse(usage: OpenAI.Completions.CompletionUsage | undefined): StreamUsage {
+    const details = (usage as unknown as Record<string, unknown>)?.prompt_tokens_details as
+      { cached_tokens?: number } | undefined
+    return {
+      tokensIn:         usage?.prompt_tokens     ?? 0,
+      tokensOut:        usage?.completion_tokens ?? 0,
+      cacheReadTokens:  details?.cached_tokens    ?? 0,
+      cacheWriteTokens: 0,
+    }
+  }
+
   // No response_format here — this primitive backs both object-shaped (spec,
   // cross-review) and array-shaped (review-and-patch hunks) JSON calls, and
   // OpenAI's json_object mode only guarantees a top-level object.
-  protected async completeNonStreaming(systemPrompt: string, userMsg: string): Promise<string> {
+  protected async completeRaw(systemPrompt: string, userMsg: string): Promise<{ text: string; usage: StreamUsage }> {
     try {
       return await withRetry(async () => {
         const res = await this.client.chat.completions.create({
@@ -166,17 +184,17 @@ export abstract class OpenAICompatibleAdapter extends BaseAdapter {
             { role: 'user',   content: userMsg },
           ],
         })
-        return res.choices[0]?.message?.content ?? ''
+        return { text: res.choices[0]?.message?.content ?? '', usage: this.usageFromResponse(res.usage) }
       }, this.retryEmitter)
     } catch (err) {
       throw this.wrapError(err, 'completeNonStreaming')
     }
   }
 
-  // stream() is a one-shot primitive — retry for streaming calls is handled at
+  // streamRaw() is a one-shot primitive — retry for streaming calls is handled at
   // the generate()/applyPatch()/fixFile() level in BaseAdapter so the token
   // accumulator can be reset on each attempt.
-  protected async stream(systemPrompt: string, userMsg: string, onToken: (token: string) => void): Promise<StreamUsage> {
+  protected async streamRaw(systemPrompt: string, userMsg: string, onToken: (token: string) => void): Promise<StreamUsage> {
     try {
       let tokensIn        = 0
       let tokensOut       = 0

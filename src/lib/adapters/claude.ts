@@ -67,6 +67,7 @@ export class ClaudeAdapter extends BaseAdapter {
       const text   = block?.type === 'text' ? block.text : ''
       if (!text.trim()) throw new Error('empty response from model — retrying')
       const tokens = res.usage.input_tokens + res.usage.output_tokens
+      this.emitUsage(this.usageFromMessage(res.usage), 'think')
 
       // If parseJSON returns null (no JSON found at all), try one repair call
       // before falling through to the prose-conversion path.
@@ -75,7 +76,8 @@ export class ClaudeAdapter extends BaseAdapter {
           const repaired = await parseWithRepair(
             text, thinkingOutputSchema,
             (err) => this.completeNonStreaming(THINKING_SYSTEM_PROMPT,
-              `Your previous response could not be parsed as JSON. Error: ${err}\nTask: ${taskDescription.slice(0, 300)}\n\nRespond with ONLY the required JSON — no markdown fences, no prose.`),
+              `Your previous response could not be parsed as JSON. Error: ${err}\nTask: ${taskDescription.slice(0, 300)}\n\nRespond with ONLY the required JSON — no markdown fences, no prose.`,
+              'think:repair'),
             'think',
             (reason) => dbg.phase1('json-repair', { reason, model: this.modelId }),
           )
@@ -111,6 +113,7 @@ export class ClaudeAdapter extends BaseAdapter {
       const block  = res.content[0]
       const text   = block?.type === 'text' ? block.text : ''
       const tokens = prevTokens + res.usage.input_tokens + res.usage.output_tokens
+      this.emitUsage(this.usageFromMessage(res.usage), 'think')
       const converted = parseThinkingOutput(text, 'anthropic', this.modelId, tokens)
       // If conversion also failed, return a clean fallback — never put raw code in the UI
       if (isUnparseableThinkingOutput(converted)) {
@@ -142,12 +145,13 @@ export class ClaudeAdapter extends BaseAdapter {
   async chat(taskDescription: string, otherThinking: ThinkingOutput, myThinking: ThinkingOutput, round: 1 | 2): Promise<AlignmentMessage> {
     const prompt = buildAlignmentPrompt(round, taskDescription, myThinking, otherThinking, undefined, undefined)
     try {
-      const text = await this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT, prompt)
+      const text = await this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT, prompt, 'chat')
       if (!text.trim()) throw new Error('empty response from model — retrying')
       const validated = await parseWithRepair(
         text, alignmentOutputSchema,
         (err) => this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT,
-          `Your previous response could not be parsed. Error: ${err}\nOriginal request:\n${prompt.slice(0, 500)}\n\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`),
+          `Your previous response could not be parsed. Error: ${err}\nOriginal request:\n${prompt.slice(0, 500)}\n\nRespond with ONLY the corrected JSON — no markdown fences, no prose.`,
+          'chat:repair'),
         'chat',
         (reason) => dbg.align('json-repair', { reason, model: this.modelId }),
       )
@@ -159,7 +163,25 @@ export class ClaudeAdapter extends BaseAdapter {
 
   // ─── Provider primitives ────────────────────────────────────────────────────
 
-  protected async completeNonStreaming(systemPrompt: string, userMsg: string): Promise<string> {
+  // Normalize Anthropic usage (input_tokens = uncached only) into TOTAL-input
+  // StreamUsage so the uncached = tokensIn - cacheRead - cacheWrite formula holds.
+  private usageFromMessage(u: {
+    input_tokens: number
+    output_tokens: number
+    cache_read_input_tokens?: number | null
+    cache_creation_input_tokens?: number | null
+  }): StreamUsage {
+    const cacheReadTokens  = u.cache_read_input_tokens     ?? 0
+    const cacheWriteTokens = u.cache_creation_input_tokens ?? 0
+    return {
+      tokensIn:  u.input_tokens + cacheReadTokens + cacheWriteTokens,
+      tokensOut: u.output_tokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+    }
+  }
+
+  protected async completeRaw(systemPrompt: string, userMsg: string): Promise<{ text: string; usage: StreamUsage }> {
     try {
       return await withRetry(async () => {
         const res = await this.client.messages.create({
@@ -171,16 +193,16 @@ export class ClaudeAdapter extends BaseAdapter {
           messages:   [{ role: 'user', content: userMsg }],
         })
         const block = res.content[0]
-        return block?.type === 'text' ? block.text : ''
+        return { text: block?.type === 'text' ? block.text : '', usage: this.usageFromMessage(res.usage) }
       }, this.retryEmitter)
     } catch (err) {
       throw wrapErr(err, 'completeNonStreaming', this.modelId)
     }
   }
 
-  // stream() is a one-shot primitive — retry is handled at the generate()/applyPatch()/
+  // streamRaw() is a one-shot primitive — retry is handled at the generate()/applyPatch()/
   // fixFile() level in BaseAdapter so the token accumulator can be reset on each attempt.
-  protected async stream(systemPrompt: string, userMsg: string, onToken: (token: string) => void): Promise<StreamUsage> {
+  protected async streamRaw(systemPrompt: string, userMsg: string, onToken: (token: string) => void): Promise<StreamUsage> {
     try {
       let tokensIn         = 0
       let tokensOut        = 0

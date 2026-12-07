@@ -23,7 +23,7 @@ type GeminiStreamChunk = {
 }
 type GeminiResponse = {
   candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-  usageMetadata?: { totalTokenCount?: number }
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number }
 }
 
 export class GoogleAdapter extends BaseAdapter {
@@ -59,7 +59,7 @@ export class GoogleAdapter extends BaseAdapter {
     systemPrompt: string,
     userPrompt:   string,
     maxTokens = 8192,
-  ): Promise<{ text: string; tokens: number }> {
+  ): Promise<{ text: string; usage: StreamUsage }> {
     return withRetry(async () => {
       const res = await fetch(
         `${this.baseUrl}/models/${this.modelId}:generateContent?key=${this.apiKey}`,
@@ -77,8 +77,14 @@ export class GoogleAdapter extends BaseAdapter {
       const data   = await res.json() as GeminiResponse
       const text   = data.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
       if (!text.trim()) throw new Error('empty response from Google model — retrying')
-      const tokens = data.usageMetadata?.totalTokenCount ?? 0
-      return { text, tokens }
+      // Google reports no cache metrics — cacheRead/Write always 0.
+      const usage: StreamUsage = {
+        tokensIn:         data.usageMetadata?.promptTokenCount     ?? 0,
+        tokensOut:        data.usageMetadata?.candidatesTokenCount ?? 0,
+        cacheReadTokens:  0,
+        cacheWriteTokens: 0,
+      }
+      return { text, usage }
     }, this.retryEmitter)
   }
 
@@ -87,13 +93,16 @@ export class GoogleAdapter extends BaseAdapter {
   async think(taskDescription: string, contextText?: string): Promise<ThinkingOutput> {
     try {
       const prompt = buildThinkingPrompt(taskDescription, contextText)
-      const { text, tokens } = await this.geminiGenerate(THINKING_SYSTEM_PROMPT, prompt, 8192)
+      const { text, usage } = await this.geminiGenerate(THINKING_SYSTEM_PROMPT, prompt, 8192)
+      this.emitUsage(usage, 'think')
+      const tokens = usage.tokensIn + usage.tokensOut
       const output = parseThinkingOutput(text, 'google', this.modelId, tokens)
       if (isUnparseableThinkingOutput(output)) {
         try {
           const conversionPrompt = buildThinkingConversionPrompt(text, taskDescription)
-          const { text: t2, tokens: t2tok } = await this.geminiGenerate('', conversionPrompt, 2048)
-          const converted = parseThinkingOutput(t2, 'google', this.modelId, tokens + t2tok)
+          const { text: t2, usage: usage2 } = await this.geminiGenerate('', conversionPrompt, 2048)
+          this.emitUsage(usage2, 'think')
+          const converted = parseThinkingOutput(t2, 'google', this.modelId, tokens + usage2.tokensIn + usage2.tokensOut)
           if (!isUnparseableThinkingOutput(converted)) return converted
         } catch { /* fall through */ }
         return { understood_as: taskDescription.slice(0, 120), assumptions: [], questions: [],
@@ -111,7 +120,7 @@ export class GoogleAdapter extends BaseAdapter {
   async chat(taskDescription: string, otherThinking: ThinkingOutput, myThinking: ThinkingOutput, round: 1 | 2): Promise<AlignmentMessage> {
     try {
       const prompt = buildAlignmentPrompt(round, taskDescription, myThinking, otherThinking, undefined, undefined)
-      const text = await this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT, prompt)
+      const text = await this.completeNonStreaming(ALIGNMENT_SYSTEM_PROMPT, prompt, 'chat')
       const raw = parseJSON<Record<string, unknown>>(text, 'alignment')
       if (!raw) throw new Error('alignment response parse failed — retrying')
       return this.makeAlignmentMessage(round, 'primary', raw)
@@ -122,16 +131,15 @@ export class GoogleAdapter extends BaseAdapter {
 
   // ─── Provider primitives ────────────────────────────────────────────────────
 
-  protected async completeNonStreaming(systemPrompt: string, userMsg: string): Promise<string> {
+  protected async completeRaw(systemPrompt: string, userMsg: string): Promise<{ text: string; usage: StreamUsage }> {
     try {
-      const { text } = await this.geminiGenerate(systemPrompt, userMsg, 8192)
-      return text
+      return await this.geminiGenerate(systemPrompt, userMsg, 8192)
     } catch (err) {
       throw this.wrapErr(err, 'completeNonStreaming')
     }
   }
 
-  protected async stream(systemPrompt: string, userMsg: string, onToken: (token: string) => void): Promise<StreamUsage> {
+  protected async streamRaw(systemPrompt: string, userMsg: string, onToken: (token: string) => void): Promise<StreamUsage> {
     try {
       const res = await fetch(
         `${this.baseUrl}/models/${this.modelId}:streamGenerateContent?key=${this.apiKey}&alt=sse`,
